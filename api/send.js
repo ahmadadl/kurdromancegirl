@@ -1,12 +1,15 @@
-import { checkRateLimit, getClientIp, isCleanText } from "../lib/guard.js";
+import { checkRateLimit, getClientIp, isJsonRequest, sanitizeText } from "../lib/guard.js";
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
 
-  const ip = getClientIp(req);
-  const rate = checkRateLimit(ip, 15);
+  if (!isJsonRequest(req)) {
+    return res.status(415).json({ ok: false, error: "Unsupported media type" });
+  }
+
+  const rate = checkRateLimit(getClientIp(req), 15);
   if (!rate.allowed) {
     return res.status(429).json({ ok: false, error: "Too many requests" });
   }
@@ -19,16 +22,25 @@ export default async function handler(req, res) {
   }
 
   try {
-    const rawMsg = typeof req.body?.message === "string" ? req.body.message.trim() : "";
-    if (!isCleanText(rawMsg, 2000)) {
+    const cleanMsg = sanitizeText(req.body?.message, 2000);
+    if (!cleanMsg) {
       return res.status(400).json({ ok: false, error: "Invalid input" });
     }
 
-    const tgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: rawMsg }),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    let tgRes;
+    try {
+      tgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: cleanMsg }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!tgRes.ok) {
       return res.status(502).json({ ok: false, error: "Delivery failed" });
