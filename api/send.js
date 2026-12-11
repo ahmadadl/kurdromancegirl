@@ -25,18 +25,40 @@ function cleanText(v, maxLen = 2000) {
   return v.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim().slice(0, maxLen);
 }
 
-async function tgPost(token, method, payload, isForm = false) {
+async function tgJson(token, method, payload) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST",
-      headers: isForm ? undefined : { "Content-Type": "application/json" },
-      body: isForm ? payload : JSON.stringify(payload),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
-    return { ok: res.ok && data.ok !== false, status: res.status };
+    return { ok: res.ok && data.ok !== false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function tgFile(token, method, fieldName, buf, filename, mimeType, caption) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const fd = new FormData();
+    fd.append("chat_id", String(process.env.TELEGRAM_CHAT_ID));
+    if (caption) fd.append("caption", caption);
+    const blob = new Blob([buf], { type: mimeType || "application/octet-stream" });
+    fd.append(fieldName, blob, filename);
+
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      body: fd,
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && data.ok !== false };
   } finally {
     clearTimeout(timer);
   }
@@ -81,13 +103,13 @@ module.exports = async function handler(req, res) {
         if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
           return res.status(400).json({ ok: false, error: "Invalid coordinates" });
         }
-        const sent = await tgPost(token, "sendLocation", { chat_id: chatId, latitude: lat, longitude: lon }, false);
+        const sent = await tgJson(token, "sendLocation", { chat_id: chatId, latitude: lat, longitude: lon });
         return res.status(sent.ok ? 200 : 502).json({ ok: sent.ok, error: sent.ok ? undefined : "Location failed" });
       }
 
       const msg = cleanText(body?.message, 2000);
       if (!msg) return res.status(400).json({ ok: false, error: "Invalid input" });
-      const sent = await tgPost(token, "sendMessage", { chat_id: chatId, text: msg }, false);
+      const sent = await tgJson(token, "sendMessage", { chat_id: chatId, text: msg });
       return res.status(sent.ok ? 200 : 502).json({ ok: sent.ok, error: sent.ok ? undefined : "Message failed" });
     } catch (e) {
       if (e?.message === "TOO_LARGE") return res.status(413).json({ ok: false, error: "Payload too large" });
@@ -110,6 +132,7 @@ module.exports = async function handler(req, res) {
 
       const kind = cleanText(String((Array.isArray(fields?.kind) ? fields.kind[0] : fields?.kind) || "photo"), 20);
       const caption = cleanText(String((Array.isArray(fields?.caption) ? fields.caption[0] : fields?.caption) || ""), 500);
+      const filename = cleanText(String(fileEntry.originalFilename || `file.${kind === "photo" ? "jpg" : "bin"}`), 120);
 
       const target = {
         photo: ["sendPhoto", "photo"],
@@ -119,13 +142,10 @@ module.exports = async function handler(req, res) {
 
       try {
         const buf = fs.readFileSync(fileEntry.filepath);
-        const fd = new FormData();
-        fd.append("chat_id", String(chatId));
-        if (caption) fd.append("caption", caption);
-        const blob = new Blob([buf], { type: fileEntry.mimetype || "application/octet-stream" });
-        fd.append(target[1], blob, fileEntry.originalFilename || `file.${kind === "photo" ? "jpg" : "bin"}`);
-
-        const sent = await tgPost(token, target[0], fd, true);
+        let sent = await tgFile(token, target[0], target[1], buf, filename, fileEntry.mimetype, caption);
+        if (!sent.ok && target[0] !== "sendDocument") {
+          sent = await tgFile(token, "sendDocument", "document", buf, filename, fileEntry.mimetype, caption);
+        }
         res.status(sent.ok ? 200 : 502).json({ ok: sent.ok, error: sent.ok ? undefined : "Media delivery failed" });
       } catch {
         res.status(500).json({ ok: false, error: "Upload processing error" });
